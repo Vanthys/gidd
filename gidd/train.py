@@ -222,9 +222,20 @@ def main(config):
                 param_group["lr"] = curr_lr
 
             batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-            loss, metrics = ddp_trainer(batch)
+            z = batch.get('z', None)  # z conditioning, if available
+            loss, metrics = ddp_trainer(batch, z=z)  #pass z
+            
+            if config.training.get('use_recon_loss', False):
+                with torch.no_grad():
+                    noise = noise_schedule.sample_prior(batch["input_ids"].shape)
+                    timesteps = torch.full((batch["input_ids"].shape[0],), 1.0 - config.model.t_eps, device=device, dtype=dtype)
+                    recon_logits = model.sample(noise, noise_schedule, z=z, num_steps=config.training.get('num_recon_steps', 50))
+                    recon_loss = F.cross_entropy(recon_logits.view(-1, model.vocab_size), batch["input_ids"].view(-1))
+                    total_loss = loss + config.training.get('recon_weight', 0.1) * recon_loss
+            else:
+                total_loss = loss
 
-            (loss * config.loss.loss_scale).backward()
+            (total_loss * config.loss.loss_scale).backward()
 
             if config.optimizer.grad_clip_norm and config.optimizer.grad_clip_norm > 0:
                 norm = torch.nn.utils.clip_grad_norm_(model.parameters(), config.optimizer.grad_clip_norm)
@@ -260,6 +271,10 @@ def main(config):
                 "train/avg_it_per_sec": (step + 1) / (curr_time - state.start_time),
                 **{f"train/{k}": v.item() if isinstance(v, torch.Tensor) else v for k, v in metrics.items()},
             })
+            
+            if config.training.get('use_recon_loss', False):
+                log_dict["train/recon_loss"] = recon_loss.item()
+            log_buffer.append(log_dict)
 
             if ((step + 1) % config.logging.log_freq) == 0:
                 metrics = {k: sum(d[k] for d in log_buffer) / len(log_buffer) for k in log_buffer[0]}
@@ -276,13 +291,22 @@ def main(config):
 
                     eval_metrics = {}
                     eval_loss = 0
+                    eval_recon_loss = 0
                     num_eval_samples = 0
                     for i, test_batch in enumerate(tqdm.tqdm(test_dl, desc="Eval", dynamic_ncols=True, total=config.logging.num_eval_batches, disable=not is_main_process)):
                         bs = test_batch["input_ids"].size(0)
 
                         test_batch = {k: v.to(device, non_blocking=True) for k, v in test_batch.items()}
-                        loss, metrics = ddp_trainer(test_batch)
+                        z_test = test_batch.get('z', None)
+                        loss, metrics = ddp_trainer(test_batch, z=z_test)
 
+                        if config.training.get('use_recon_loss', False):
+                            noise = noise_schedule.sample_prior(batch["input_ids"].shape)
+                            timesteps = torch.full((bs,), 1.0 - config.model.t_eps, device=device, dtype=dtype)
+                            recon_logits = model.sample(noise, timesteps, z=z_test, num_steps=config.training.get('num_recon_steps', 50))
+                            recon_loss = F.cross_entropy(recon_logits.view(-1, model.vocab_size), test_batch["input_ids"].view(-1))
+                            eval_recon_loss += recon_loss.item() * bs
+                        
                         for k, v in metrics.items():
                             eval_metrics[k] = eval_metrics.get(k, 0) + (v.item() if isinstance(v, torch.Tensor) else v) * bs
 
@@ -299,11 +323,14 @@ def main(config):
                     dist.barrier()
 
                     eval_elapsed_time = time.time() - eval_start_time
-                    logger.log({
+                    log_dict = {
                         "eval/loss": eval_loss / num_eval_samples,
                         "eval/time_taken": eval_elapsed_time,
                         **{f"eval/{k}": v / num_eval_samples for k, v in eval_metrics.items()},
-                    }, step=step)
+                    }
+                    if config.training.get('use_recon_loss', False):
+                        log_dict["eval/recon_loss"] = eval_recon_loss / num_eval_samples
+                    logger.log(log_dict, step=step)
                     model.train()
 
             ### SAVE ###

@@ -28,14 +28,14 @@ class DiffusionTrainer(nn.Module):
         self.dtype = dtype if dtype else self.dtype
         return super().to(device, dtype)
 
-    def forward(self, batch):
+    def forward(self, batch, z=None):
         batch_size = batch["input_ids"].size(0)
 
         with torch.autocast(device_type=self.device.type, dtype=self.dtype):
             t = sample_t(self.config, batch_size, device=self.device)
             z_t = self.noise_schedule.sample_zt(batch["input_ids"], t)
 
-            logits = self.model(z_t, t)
+            logits = self.model(z_t, t, z=z)
             loss, _, metrics = self.loss_fn.forward(
                 logits=logits,
                 input_ids=batch["input_ids"],
@@ -64,12 +64,12 @@ class AutoregressiveTrainer(nn.Module):
         self.dtype = dtype if dtype else self.dtype
         return super().to(device, dtype)
 
-    def forward(self, batch):
+    def forward(self, batch, z=None):
         with torch.autocast(device_type=self.device.type, dtype=self.dtype):
             labels = batch["input_ids"][:, 1:]
             loss_mask = batch["attention_mask"][:, :-1]
 
-            logits = self.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"], use_cache=False).logits
+            logits = self.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"], use_cache=False, z=z).logits
             logits = logits[:, :-1]
             loss = self.loss_fn(logits.transpose(1, 2), labels)
             total_loss = (loss * loss_mask).sum()

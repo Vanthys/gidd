@@ -15,6 +15,7 @@ class DITConfig(PretrainedConfig):
         attention_dropout: float = 0.0,
         p_uniform: float = 0.0,
         t_eps: float = 1e-4,
+        conditioning_dim: int = 0, #Optional conditioning dim (if dim> 0, conditioning is used)
         **kwargs
     ):
         super().__init__(**kwargs)
@@ -27,3 +28,4 @@ class DITConfig(PretrainedConfig):
         self.attention_dropout = attention_dropout
         self.p_uniform = p_uniform
         self.t_eps = t_eps
+        self.conditioning_dim = conditioning_dim

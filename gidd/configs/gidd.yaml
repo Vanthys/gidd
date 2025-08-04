@@ -10,6 +10,7 @@ model:
   diffusion_process: gidd
   p_uniform: 0.0
   t_eps: 1e-4
+  conditioning_dim: 384 #NOTE if set to 0, no conditioning is applied
 
 training:
   resume: null
@@ -22,6 +23,9 @@ training:
   low_discrepancy_sampling: True
   dtype: bf16
   compile_model: True
+  use_recon_loss: true # cond
+  recon_weight: 0.1 # cond
+  num_recon_steps: 5 # cond
 
 loss:
   loss_type: gidd
@@ -30,3 +34,8 @@ loss:
   max_loss_weight: 2.0
   loss_scale: 1.0
   reduction: tokenmean
+
+data:
+  conditioning_model_name: "sentence-transformers/all-MiniLM-L6-v2"
+  condition_key: "article"
+  target_key: "highlights"

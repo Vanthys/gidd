@@ -8,29 +8,69 @@ from typing import Callable
 import numpy as np
 import torch
 import hydra
-from transformers import BatchEncoding, PreTrainedTokenizer
+from transformers import BatchEncoding, PreTrainedTokenizer, AutoModel, AutoTokenizer
 from datasets import load_dataset, Dataset
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
 
+def get_conditioning_model(config):
+    model_name = config.data.conditioning_model_name
+    if model_name is None:
+        model_name = 'sentence-transformers/all-MiniLM-L6-v2' #TODO choose a better default model?? 
+
+
+    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=config.data.trust_remote_code)
+    if tokenizer.pad_token is None:
+        if tokenizer.eos_token is not None:
+            tokenizer.pad_token = tokenizer.eos_token
+        else:
+            tokenizer.add_special_tokens({'pad_token': '[PAD]'}) #TODO: FIX????!!
+            tokenizer.pad_token = '[PAD]'
+
+    model = AutoModel.from_pretrained(model_name, trust_remote_code=config.data.trust_remote_code)
+    model.eval()
+    model.requires_grad_(False)
+
+    return model, tokenizer
+
+
 def get_dataset(config, num_proc=32):
     test_size = int(config.data.test_size)
     n_proc = min(os.cpu_count(), num_proc)
-    train_ds = load_dataset(
-        config.data.dataset_name,
-        config.data.dataset_subset,
-        split=f"train[:-{test_size}]",
-        trust_remote_code=config.data.trust_remote_code,
-        num_proc=n_proc,
-    )
-    test_ds = load_dataset(
-        config.data.dataset_name,
-        config.data.dataset_subset,
-        split=f"train[-{test_size}:]",
-        trust_remote_code=config.data.trust_remote_code,
-        num_proc=n_proc,
-    )
+    dataset_name = config.data.dataset_name
+    dataset_subset = config.data.dataset_subset
+
+    if dataset_name in ["wikitext", "abisee/cnn_dailymail"]:
+        train_ds = load_dataset(
+            dataset_name,
+            dataset_subset,
+            split="train",
+            trust_remote_code=config.data.trust_remote_code,
+            num_proc=n_proc,
+        )
+        test_ds = load_dataset(
+            dataset_name,
+            dataset_subset,
+            split="validation",
+            trust_remote_code=config.data.trust_remote_code,
+            num_proc=n_proc,
+        )
+    else:
+        train_ds = load_dataset(
+            dataset_name,
+            dataset_subset,
+            split=f"train[:-{test_size}]",
+            trust_remote_code=config.data.trust_remote_code,
+            num_proc=n_proc,
+        )
+        test_ds = load_dataset(
+            dataset_name,
+            dataset_subset,
+            split=f"train[-{test_size}:]",
+            trust_remote_code=config.data.trust_remote_code,
+            num_proc=n_proc,
+        )
 
     return train_ds, test_ds
 
@@ -114,11 +154,35 @@ def pretokenized_collator(examples, pad_token_id=0, tokens_key="input_ids"):
     return BatchEncoding({"input_ids": input_ids, "attention_mask": attn_masks}, tensor_type="pt", n_sequences=len(input_ids))
 
 
-def subsample_collator(config, tokenizer, examples, text_key="text"):
+def subsample_collator(config, tokenizer, examples, conditioning_model=None, conditioning_tokenizer=None, text_key="text"):
     bos_token_id = tokenizer.bos_token_id or tokenizer.cls_token_id
     eos_token_id = tokenizer.eos_token_id or tokenizer.sep_token_id
 
-    examples = [x[text_key] for x in examples]
+
+   
+
+    if conditioning_model is not None and conditioning_tokenizer is not None:
+        condition_key = config.data.get('condition_key', 'article')
+        target_key = config.data.get('target_key', 'highlights')
+        condition_texts = [x[condition_key] for x in examples]
+        examples = [x[target_key] for x in examples]
+        #Tokenize raw texts with conditioning tokenizer
+        tokens_cond = conditioning_tokenizer(
+            condition_texts, 
+            padding=True, 
+            truncation=True, 
+            max_length=512,  # TODO: fix
+            return_tensors="pt"
+        )
+        
+        with torch.no_grad():
+            outputs = conditioning_model(**tokens_cond)
+            z = outputs.last_hidden_state.mean(dim=1).to(torch.bfloat16) # TODO Fix DATATYPE
+
+    else:
+        examples = [x[text_key] for x in examples]
+        z = None  #No conditioning
+
     tokens = tokenizer(examples, truncation=False, return_tensors="np")
     max_length = config.model.max_seq_len
     input_ids = []
@@ -148,7 +212,14 @@ def subsample_collator(config, tokenizer, examples, text_key="text"):
         attn_masks.append(attn_mask)
     input_ids = torch.from_numpy(np.array(input_ids)).to(torch.long)
     attn_masks = torch.from_numpy(np.array(attn_masks)).to(torch.long)
-    return BatchEncoding({"input_ids": input_ids, "attention_mask": attn_masks}, tensor_type="pt", n_sequences=len(input_ids))
+    batch_dict = {
+        "input_ids": input_ids, 
+        "attention_mask": attn_masks,
+    }
+    if z is not None:
+        batch_dict["z"] = z.to(torch.bfloat16)  # TODO Fix DATATYPE
+
+    return BatchEncoding(batch_dict, tensor_type="pt", n_sequences=len(input_ids))
 
 
 def _get_dataloader(config, ds, shuffle, drop_last, batch_size, collate_fn):
@@ -179,6 +250,9 @@ def get_dataloaders(config, tokenizer, train_batch_size=None, eval_batch_size=No
         eval_batch_size = config.training.eval_batch_size
 
     train_ds, test_ds = get_dataset(config)
+
+    conditioning_model, conditioning_tokenizer = get_conditioning_model(config)
+    
 
     if config.data.pre_tokenize:
         max_seq_len = config.model.max_seq_len
@@ -211,7 +285,14 @@ def get_dataloaders(config, tokenizer, train_batch_size=None, eval_batch_size=No
         if config.data.sequence_packing:
             raise ValueError("Sequence packing requires pre-tokenization.")
 
-        collate_fn = functools.partial(subsample_collator, config, tokenizer, text_key="text")
+        collate_fn = functools.partial(
+            subsample_collator, 
+            config, 
+            tokenizer, 
+            conditioning_model=conditioning_model,
+            conditioning_tokenizer=conditioning_tokenizer,
+            text_key="text"
+        )
 
     train_dl = _get_dataloader(config, train_ds, shuffle=True, drop_last=True, batch_size=train_batch_size, collate_fn=collate_fn)
     test_dl = _get_dataloader(config, test_ds, shuffle=False, drop_last=False, batch_size=eval_batch_size, collate_fn=collate_fn)

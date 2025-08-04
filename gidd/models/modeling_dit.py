@@ -186,9 +186,9 @@ class TimestepEmbedder(nn.Module):
     half = dim // 2
     freqs = torch.exp(
       - math.log(max_period)
-      * torch.arange(start=0, end=half, dtype=torch.float32)
+      * torch.arange(start=0, end=half, dtype=torch.bfloat16)
       / half).to(device=t.device)
-    args = t[:, None].float() * freqs[None]
+    args = t[:, None] * freqs[None]
     embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
     if dim % 2:
       embedding = torch.cat(
@@ -237,6 +237,12 @@ class DDiTBlock(nn.Module):
     self.attn_out = nn.Linear(dim, dim, bias=False)
     self.dropout1 = nn.Dropout(dropout)
 
+    self.norm_cross = LayerNorm(dim) 
+    self.cross_q = nn.Linear(dim, dim, bias=False) 
+    self.cross_kv = nn.Linear(dim, 2 * dim, bias=False) 
+    self.cross_out = nn.Linear(dim, dim, bias=False)  
+    self.dropout_cross = nn.Dropout(dropout)  #TODO discuss if needed
+
     self.norm2 = LayerNorm(dim)
     self.mlp = nn.Sequential(
       nn.Linear(dim, mlp_ratio * dim, bias=True),
@@ -245,7 +251,7 @@ class DDiTBlock(nn.Module):
     self.dropout2 = nn.Dropout(dropout)
     self.dropout = dropout
 
-    self.adaLN_modulation = nn.Linear(cond_dim, 6 * dim, bias=True)
+    self.adaLN_modulation = nn.Linear(cond_dim, 9 * dim, bias=True) #Modified -> 6 to 9 
     self.adaLN_modulation.weight.data.zero_()
     self.adaLN_modulation.bias.data.zero_()
 
@@ -256,13 +262,13 @@ class DDiTBlock(nn.Module):
       return bias_dropout_add_scale_fused_inference
 
 
-  def forward(self, x, rotary_cos_sin, c, seqlens=None):
+  def forward(self, x, rotary_cos_sin, c, seqlens=None, z_proj=None):
     batch_size, seq_len = x.shape[0], x.shape[1]
 
     bias_dropout_scale_fn = self._get_bias_dropout_scale()
 
-    (shift_msa, scale_msa, gate_msa, shift_mlp,
-     scale_mlp, gate_mlp) = self.adaLN_modulation(c)[:, None].chunk(6, dim=2)
+    (shift_msa, scale_msa, gate_msa, shift_cross, scale_cross, gate_cross, shift_mlp,
+     scale_mlp, gate_mlp) = self.adaLN_modulation(c)[:, None].chunk(9, dim=2)
 
     # attention operation
     x_skip = x
@@ -299,6 +305,32 @@ class DDiTBlock(nn.Module):
                               gate_msa,
                               x_skip,
                               self.dropout)
+    if z_proj is not None:
+      x_skip = x
+      x = modulate_fused(self.norm_cross(x), shift_cross, scale_cross)
+
+   
+      q = self.cross_q(x)  # Query from x [b s d]
+      kv = self.cross_kv(z_proj)  # KV from z_proj [b 1 2d]
+      k, v = kv[:, :, :self.dim], kv[:, :, self.dim:]  # Split [b 1 d] each
+
+      # Expand k,v to match seq_len (broadcast attention)
+      k = k.repeat(1, seq_len, 1)  # [b s d]
+      v = v.repeat(1, seq_len, 1)  # [b s d]
+
+    
+      d_head = self.dim // self.n_heads
+      q = rearrange(q, 'b s (h d) -> b h s d', h=self.n_heads, d=d_head)
+      k = rearrange(k, 'b s (h d) -> b h s d', h=self.n_heads, d=d_head)
+      v = rearrange(v, 'b s (h d) -> b h s d', h=self.n_heads, d=d_head)
+
+      attn_out = F.scaled_dot_product_attention(q, k, v)  # [b h s d]
+
+      attn_out = rearrange(attn_out, 'b h s d -> b s (h d)')
+
+      x = self.cross_out(attn_out)
+
+      x = bias_dropout_scale_fn(x, None, gate_cross, x_skip, self.dropout)  # TODO discus if needed
 
     # mlp operation
     x = bias_dropout_scale_fn(
@@ -371,6 +403,11 @@ class DIT(PreTrainedModel):
       config.vocab_size,
       config.timestep_cond_dim)
 
+    if config.conditioning_dim > 0:
+      self.z_projector = nn.Linear(config.conditioning_dim, config.hidden_size)
+      self.z_projector.weight.data.zero_()
+      self.z_projector.bias.data.zero_()
+
   def _get_bias_dropout_scale(self):
     if self.training:
       return bias_dropout_add_scale_fused_train
@@ -383,8 +420,12 @@ class DIT(PreTrainedModel):
 
     rotary_cos_sin = self.rotary_emb(x)
 
+    z_proj = None
+    if z is not None and hasattr(self, 'z_projector'):
+      z_proj = self.z_projector(z).unsqueeze(1)
+
     for i in range(len(self.blocks)):
-      x = self.blocks[i](x, rotary_cos_sin, c, seqlens=None)
+      x = self.blocks[i](x, rotary_cos_sin, c, seqlens=None, z_proj=z_proj)
     x = self.output_layer(x, c)
 
     return x

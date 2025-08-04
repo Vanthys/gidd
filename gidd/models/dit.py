@@ -142,7 +142,7 @@ class LayerNorm(nn.Module):
     self.weight = nn.Parameter(torch.ones([dim]))
     self.dim = dim
   def forward(self, x):
-    x = F.layer_norm(x.float(), [self.dim])
+    x = F.layer_norm(x, [self.dim])
     return x * self.weight[None,None,:]
 
 
@@ -185,9 +185,9 @@ class TimestepEmbedder(nn.Module):
     half = dim // 2
     freqs = torch.exp(
       - math.log(max_period)
-      * torch.arange(start=0, end=half, dtype=torch.float32)
+      * torch.arange(start=0, end=half, dtype=t.dtype)
       / half).to(device=t.device)
-    args = t[:, None].float() * freqs[None]
+    args = t[:, None] * freqs[None]
     embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
     if dim % 2:
       embedding = torch.cat(
@@ -236,6 +236,14 @@ class DDiTBlock(nn.Module):
     self.attn_out = nn.Linear(dim, dim, bias=False)
     self.dropout1 = nn.Dropout(dropout)
 
+    #OPTIONAL CROSS ATTENTION LAYER for conditioning!!
+
+    self.norm_cross = LayerNorm(dim)
+    self.cross_q = nn.Linear(dim, dim, bias=False)
+    self.cross_kv = nn.Linear(dim, 2 * dim, bias=False)
+    self.cross_out = nn.Linear(dim, dim, bias=False)
+    self.dropout_cross = nn.Dropout(dropout) #TODO: discuss if dropout is needed here
+
     self.norm2 = LayerNorm(dim)
     self.mlp = nn.Sequential(
       nn.Linear(dim, mlp_ratio * dim, bias=True),
@@ -244,7 +252,8 @@ class DDiTBlock(nn.Module):
     self.dropout2 = nn.Dropout(dropout)
     self.dropout = dropout
 
-    self.adaLN_modulation = nn.Linear(cond_dim, 6 * dim, bias=True)
+    self.adaLN_modulation = nn.Linear(cond_dim, 9 * dim, bias=True) # MODIFIED: 6 -> 9
+    # 6 for attention, 3 for mlp
     self.adaLN_modulation.weight.data.zero_()
     self.adaLN_modulation.bias.data.zero_()
 
@@ -253,6 +262,7 @@ class DDiTBlock(nn.Module):
     per_token_flops += 2 * self.dim * 3 * self.dim  # attn_qkv
     per_token_flops += 2 * seq_len * self.dim  # softmax attention
     per_token_flops += 2 * self.dim * self.dim  # attn_out
+    #TODO: ADD CROSS ATTENTION FLOPS for accuracy
     per_token_flops += 2 * 2 * self.dim * 4 * self.dim  # mlp
     flops = per_token_flops * seq_len
     flops += 2 * self.cond_dim * 6 * self.dim  # adaLN_modulation
@@ -265,13 +275,13 @@ class DDiTBlock(nn.Module):
       return bias_dropout_add_scale_fused_inference
 
 
-  def forward(self, x, rotary_cos_sin, c, seqlens=None):
+  def forward(self, x, rotary_cos_sin, c, seqlens=None, z_proj=None):
     batch_size, seq_len = x.shape[0], x.shape[1]
 
     bias_dropout_scale_fn = self._get_bias_dropout_scale()
 
-    (shift_msa, scale_msa, gate_msa, shift_mlp,
-     scale_mlp, gate_mlp) = self.adaLN_modulation(c)[:, None].chunk(6, dim=2)
+    (shift_msa, scale_msa, gate_msa, shift_cross, scale_cross, gate_cross, shift_mlp, #ADDED cross attenention modulation #TODO: discuss
+     scale_mlp, gate_mlp) = self.adaLN_modulation(c)[:, None].chunk(9, dim=2) # MODIFIED: 6 -> 9 fore 
 
     # attention operation
     x_skip = x
@@ -309,6 +319,33 @@ class DDiTBlock(nn.Module):
                               x_skip,
                               self.dropout)
 
+    # Cross attention operation for conditioning
+    if z_proj is not None:
+      x_skip = x
+      x = modulate_fused(self.norm_cross(x), shift_cross, scale_cross) #TODO: discuss if cross attention modulation is needed
+
+      q = self.cross_q(x)  # Query from x [b s d]
+      kv = self.cross_kv(z_proj)  # KV from z_proj [b 1 2d]
+      k, v = kv[:, :, :self.dim], kv[:, :, self.dim:]  # Split [b 1 d] each
+
+      # Expand k,v to match seq_len (broadcast attention)
+      k = k.repeat(1, seq_len, 1)  # [b s d]
+      v = v.repeat(1, seq_len, 1)  # [b s d]
+
+      # Rearrange for scaled_dot_product_attention (expects [b h s d])
+      d_head = self.dim // self.n_heads
+      q = rearrange(q, 'b s (h d) -> b h s d', h=self.n_heads, d=d_head)
+      k = rearrange(k, 'b s (h d) -> b h s d', h=self.n_heads, d=d_head)
+      v = rearrange(v, 'b s (h d) -> b h s d', h=self.n_heads, d=d_head)
+
+      attn_out = F.scaled_dot_product_attention(q, k, v)  # [b h s d]
+
+      attn_out = rearrange(attn_out, 'b h s d -> b s (h d)') #TODO: NO IDEA IF CORRECT
+
+      x = self.cross_out(attn_out)
+
+      x = bias_dropout_scale_fn(x, None, gate_cross, x_skip, self.dropout)  # TODO: DISCUSS IF NEEDED
+
     # mlp operation
     x = bias_dropout_scale_fn(
       self.mlp(modulate_fused(
@@ -321,7 +358,7 @@ class DDiTBlock(nn.Module):
 class EmbeddingLayer(nn.Module):
   def __init__(self, dim, vocab_dim):
     super().__init__()
-    self.embedding = nn.Parameter(torch.empty((vocab_dim, dim)))
+    self.embedding = nn.Parameter(torch.empty((vocab_dim, dim)).to(torch.bfloat16))
     torch.nn.init.kaiming_uniform_(self.embedding, a=math.sqrt(5))
 
   def forward(self, x):
@@ -379,6 +416,11 @@ class DIT(nn.Module, huggingface_hub.PyTorchModelHubMixin):
       config.model.hidden_size,
       self.rounded_vocab_size,
       config.model.cond_dim)
+
+    if config.model.get('conditioning_dim', 0) > 0:
+      self.z_projector = nn.Linear(config.model.get('conditioning_dim', 0), config.model.hidden_size)
+      self.z_projector.weight.data.zero_()
+      self.z_projector.bias.data.zero_()
     
     self.register_buffer("logit_bias", torch.full((1, 1, 1), 0.0))
 
@@ -391,16 +433,55 @@ class DIT(nn.Module, huggingface_hub.PyTorchModelHubMixin):
     else:
       return  bias_dropout_add_scale_fused_inference
 
-  def forward(self, indices, sigma):
+  def forward(self, indices, sigma, z=None):
     x = self.vocab_embed(indices)
     c = F.silu(self.sigma_map(sigma))
 
     rotary_cos_sin = self.rotary_emb(x)
 
+    z_proj = None
+    if z is not None and hasattr(self, 'z_projector'):
+      z = z.to(torch.bfloat16)
+      z_proj = self.z_projector(z).unsqueeze(1)  # [b, 1, hidden_size]
+    
     for i in range(len(self.blocks)):
-      x = self.blocks[i](x, rotary_cos_sin, c, seqlens=None)
+      x = self.blocks[i](x, rotary_cos_sin, c, seqlens=None, z_proj=z_proj)  #Pass z_proj if available
     x = self.output_layer(x, c)
 
     x = x.scatter_add(-1, indices.unsqueeze(-1), self.logit_bias.to(x.dtype).expand_as(x))
 
     return x
+
+  # TODO discuss
+  def sample(self, x_t, noise_schedule, z=None, num_steps=50):
+        """Sample/reconstruct from noise conditioned on z."""
+        if z is not None:
+          z = z.to(torch.bfloat16)
+        
+        batch_size = x_t.shape[0]
+        device = x_t.device
+        dtype = torch.bfloat16
+        for i in range(num_steps):
+            t = torch.linspace(1.0 - self.config.model.t_eps, self.config.model.t_eps, num_steps, device=device, dtype=dtype)[i]
+            t = t.repeat(batch_size)
+            with torch.no_grad():
+                print("Z DTYPE: ", z.dtype if z is not None else "None")
+                print("XT DTYPE: ", x_t.dtype if z is not None else "None")
+                print("t DTYPE: ", t.dtype if z is not None else "None")
+                
+                logits = self.forward(x_t, t, z=z)
+                probs = F.softmax(logits, dim=-1)
+                probs = noise_schedule.probs_at_t(probs, t)
+                x_t = sample_categorical(probs)
+        return x_t
+
+  def sample_old(self, x_t, noise_schedule, z=None, num_steps=50):
+      batch_size = x_t.shape[0]
+      for i in range(num_steps):
+          t = torch.full((batch_size,), 1.0 - (i / num_steps) * (1.0 - self.config.model.t_eps), device=x_t.device)
+          logits = self.forward(x_t, t, z=z)
+          probs = F.softmax(logits, dim=-1)
+          probs = noise_schedule.probs_at_t(probs, t)
+          x_t = sample_categorical(probs)
+      return x_t
+      
